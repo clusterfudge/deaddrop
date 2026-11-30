@@ -474,7 +474,8 @@
      * An iOS standalone context resolves target="_blank" into an in-app
      * browser view rather than the browser, and an in-app browser view does
      * not resolve universal links. The `x-safari-https:` scheme re-dispatches
-     * the URL through Safari, where a universal link reaches its native app.
+     * the URL to Safari, which loads it as a page; that load is not a link tap,
+     * so it does not hand a universal link to its native app either.
      * iOS has no `x-safari-http:` counterpart, so only https URLs are handed
      * off. An unhandled scheme leaves the document visible, so the deferred
      * window.open opens the in-app view instead of dropping the link.
@@ -3945,6 +3946,14 @@
     
     // ==================== EVENT LISTENERS ====================
     
+    /**
+     * Hosts whose iOS app claims their URLs as universal links. iOS resolves a
+     * universal link on a tapped top-level navigation, so in an installed iOS
+     * web app these links drop target="_blank" (an in-app browser view) and
+     * skip openInSafari() (a Safari page load), and navigate the app frame.
+     */
+    const UNIVERSAL_LINK_HOSTS = new Set(['github.com', 'www.github.com']);
+
     // A browser tab honours the anchor's own target="_blank"; an installed iOS
     // web app needs the hand-off in openInSafari().
     document.addEventListener('click', (e) => {
@@ -3953,6 +3962,10 @@
         if (!anchor) return;
         const href = anchor.getAttribute('href');
         if (!href || !isExternalUrl(href) || anchor.protocol !== 'https:') return;
+        if (UNIVERSAL_LINK_HOSTS.has(anchor.hostname)) {
+            anchor.removeAttribute('target');
+            return;
+        }
         e.preventDefault();
         openInSafari(anchor.href);
     });

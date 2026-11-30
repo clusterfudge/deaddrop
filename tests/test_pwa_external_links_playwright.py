@@ -140,3 +140,18 @@ def test_ios_standalone_http_click_not_intercepted(page):
     page.wait_for_timeout(1500)
     assert page.evaluate("() => window.__opened") == []
     assert page.url == f"{BASE_URL}/app"
+
+
+def test_ios_standalone_github_click_navigates_app_frame(page):
+    # A universal-link host skips the Safari hand-off and loses target="_blank",
+    # so the tap is a top-level navigation iOS can hand to the GitHub app.
+    _mount(
+        page,
+        "[PR](https://github.com/clusterfudge/deaddrop/pull/133)",
+        standalone=True,
+        ios=True,
+    )
+    page.click("#test-body a")
+    page.wait_for_timeout(1500)
+    assert page.evaluate("() => window.__opened") == []
+    assert page.get_attribute("#test-body a", "target") is None
