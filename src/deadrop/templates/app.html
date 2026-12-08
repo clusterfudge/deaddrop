@@ -1743,12 +1743,16 @@
      * but it must not show `**bold**` as literal asterisks either.
      */
     function replySnippet(msg) {
-        // A question's body is JSON; the quote gets its prompt.
+        // A question's body is JSON; the quote gets its prompt. A fence's
+        // JSON is dropped the same way, keeping the text around it.
+        const fence = msg.content_type === 'text/markdown' ? parseQuestionFence(msg.body) : null;
         const source = msg.content_type === QUESTION_CONTENT_TYPE
             ? questionFallbackText(msg.body).split('\n')[0]
-            : msg.content_type === PLAYER_CONTENT_TYPE
-                ? playerSnippet(msg.body)
-                : (msg.body || '');
+            : fence
+                ? (fence.text || fence.payload.title || fence.payload.questions[0].prompt)
+                : msg.content_type === PLAYER_CONTENT_TYPE
+                    ? playerSnippet(msg.body)
+                    : (msg.body || '');
         const text = source
             .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')   // links → link text
             .replace(/[*_`~#>]/g, '')
@@ -1998,6 +2002,10 @@
         } catch (e) {
             return null;
         }
+        return questionFromData(data);
+    }
+
+    function questionFromData(data) {
         if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
 
         const title = typeof data.title === 'string' ? data.title.trim() : '';
@@ -2019,6 +2027,99 @@
         const single = parseQuestionEntry(data);
         if (!single) return null;
         return { title, isForm: false, questions: [single] };
+    }
+
+    // The notes-site card syntax: a ```question fence in a markdown message,
+    // holding deaddrop_ask's loose input shape rather than the wire shape.
+    const QUESTION_FENCE_RE = /^```question[ \t]*\n([\s\S]*?)\n```[ \t]*$/m;
+
+    /** deaddrop_ask's `_slug`: an ID_RE-safe id derived from a label. */
+    function fenceSlug(text, fallback) {
+        const slug = String(text || '').trim()
+            .replace(/[^A-Za-z0-9._-]+/g, '-')
+            .replace(/^[-._]+|[-._]+$/g, '')
+            .slice(0, 40)
+            .toLowerCase();
+        return slug && slug !== QUESTION_FREE_TEXT_ID ? slug : fallback;
+    }
+
+    /**
+     * deaddrop_ask's `_normalize`, so a fence and the card the tool would
+     * post from the same JSON get the same qids and option ids: `question`
+     * for `prompt`, bare-string options, ids minted from text when absent,
+     * and one question posted as a single card rather than a form.
+     */
+    function normalizeFenceQuestion(data) {
+        if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+        const raw = Array.isArray(data.questions) ? data.questions : [data];
+        const questions = raw.map((entry, i) => {
+            if (!entry || typeof entry !== 'object') return entry;
+            const prompt = String(entry.question || entry.prompt || '').trim();
+            const options = Array.isArray(entry.options)
+                ? entry.options.map((opt, j) => {
+                    if (typeof opt === 'string') opt = { label: opt };
+                    if (!opt || typeof opt !== 'object') return opt;
+                    const id = String(opt.id || '').trim() || fenceSlug(opt.label, `opt${j + 1}`);
+                    return { ...opt, id };
+                })
+                : entry.options;
+            const qid = String(entry.qid || entry.id || '').trim() || fenceSlug(prompt, `q${i + 1}`);
+            return { ...entry, qid, prompt, options };
+        });
+        if (questions.length === 1) return { ...questions[0], title: data.title };
+        return { title: data.title, questions };
+    }
+
+    /**
+     * The first ```question fence in a markdown body that parses as a card:
+     * {payload, text}, where text is the body with the fence removed. Null
+     * when there is none, so a broken fence stays a visible code block.
+     */
+    function parseQuestionFence(body) {
+        const match = QUESTION_FENCE_RE.exec(body || '');
+        if (!match) return null;
+        let data;
+        try {
+            data = JSON.parse(match[1]);
+        } catch (e) {
+            return null;
+        }
+        const payload = questionFromData(normalizeFenceQuestion(data));
+        if (!payload) return null;
+        const text = body.slice(0, match.index) + body.slice(match.index + match[0].length);
+        return { payload, text: text.trim() };
+    }
+
+    /**
+     * A fence written beside a deaddrop_ask of the same question: the
+     * sender's adjacent message, either side, is a card asking as many
+     * questions. That card is the one to answer, so the fence yields none.
+     */
+    function isShadowedFence(msg, payload, messages) {
+        const i = messages.findIndex(m => m.mid === msg.mid);
+        if (i < 0) return false;
+        const sameCount = m => {
+            if (m.content_type !== QUESTION_CONTENT_TYPE) return false;
+            const card = parseQuestion(m.body);
+            return !!card && card.questions.length === payload.questions.length;
+        };
+        const own = m => m.from_id === msg.from_id && m.content_type !== 'reaction';
+        const before = messages.slice(0, i).reverse().find(own);
+        const after = messages.slice(i + 1).find(own);
+        return (!!before && sameCount(before)) || (!!after && sameCount(after));
+    }
+
+    /**
+     * The question a room message carries, or null: an x-question body, or
+     * an unshadowed ```question fence in a markdown body. Everything keyed
+     * by a question's mid (staging, answers, read-back) goes through here.
+     */
+    function messageQuestion(msg, messages = roomMessages) {
+        if (msg.content_type === QUESTION_CONTENT_TYPE) return parseQuestion(msg.body);
+        if (msg.content_type !== 'text/markdown') return null;
+        const fence = parseQuestionFence(msg.body);
+        if (!fence || isShadowedFence(msg, fence.payload, messages)) return null;
+        return fence.payload;
     }
 
     /**
@@ -2060,8 +2161,7 @@
     function buildAnswerMap(messages) {
         const payloadByMid = new Map();
         for (const msg of messages) {
-            if (msg.content_type !== QUESTION_CONTENT_TYPE) continue;
-            const payload = parseQuestion(msg.body);
+            const payload = messageQuestion(msg, messages);
             if (payload) payloadByMid.set(msg.mid, payload);
         }
 
@@ -2557,7 +2657,7 @@
     function goToQuestionStep(questionMid, step) {
         const msg = findRoomMessage(questionMid);
         if (!msg) return;
-        const payload = parseQuestion(msg.body);
+        const payload = messageQuestion(msg);
         if (!payload || !payload.isForm) return;
         questionStep.set(questionMid,
             Math.min(Math.max(step, 0), payload.questions.length));
@@ -2619,7 +2719,7 @@
             `.view:not(.hidden) .room-message[data-mid="${questionMid}"] .question-card`);
         const msg = findRoomMessage(questionMid);
         if (!card || !msg) return;
-        const payload = parseQuestion(msg.body);
+        const payload = messageQuestion(msg);
         if (!payload || !payload.isForm) return;
         syncFormChrome(card, msg, payload, currentStep(questionMid, payload));
     }
@@ -2629,14 +2729,14 @@
      * option does not rebuild the message list.
      */
     function rerenderQuestionCard(questionMid) {
+        // Replace the card alone: a fence's message body also holds its text.
         const holder = document.querySelector(
-            `.view:not(.hidden) .room-message[data-mid="${questionMid}"] .message-body`);
+            `.view:not(.hidden) .room-message[data-mid="${questionMid}"] .message-body > .question-card`);
         const msg = findRoomMessage(questionMid);
         if (!holder || !msg) return;
-        const payload = parseQuestion(msg.body);
+        const payload = messageQuestion(msg);
         if (!payload) return;
-        holder.innerHTML = '';
-        holder.appendChild(renderQuestionCard(msg, payload, buildAnswerMap(roomMessages)));
+        holder.replaceWith(renderQuestionCard(msg, payload, buildAnswerMap(roomMessages)));
     }
 
     /**
@@ -2702,7 +2802,7 @@
     async function submitQuestionForm(questionMid) {
         const msg = findRoomMessage(questionMid);
         if (!msg) return;
-        const payload = parseQuestion(msg.body);
+        const payload = messageQuestion(msg);
         if (!payload || !payload.isForm) return;
         if (payload.questions.some(q => !isStagedSettled(questionMid, q))) return;
 
@@ -2738,7 +2838,7 @@
     function questionByQid(questionMid, qid) {
         const msg = findRoomMessage(questionMid);
         if (!msg) return null;
-        const payload = parseQuestion(msg.body);
+        const payload = messageQuestion(msg);
         if (!payload) return null;
         return payload.questions.find(q => q.qid === qid) || null;
     }
@@ -3086,13 +3186,15 @@
     function renderMessageElement(msg, reactionMap, answerMap) {
         const isMe = msg.from_id === credentials.id;
         const isPending = msg.pending;
-        const question = msg.content_type === QUESTION_CONTENT_TYPE
-            ? parseQuestion(msg.body) : null;
+        const question = messageQuestion(msg);
+        // A fence renders as the text around it, plus the card unless a
+        // deaddrop_ask beside it already carries the same question.
+        const fence = msg.content_type === 'text/markdown' ? parseQuestionFence(msg.body) : null;
         const player = msg.content_type === PLAYER_CONTENT_TYPE
             ? parsePlayer(msg.body, msg.attachments) : null;
         // A question's or player's body is drawn as a card and an answer's is
         // machine plumbing the card reads back; none renders as message text.
-        const bodyIsRendered = !question && !player && !isAnswerMessage(msg, answerMap);
+        const bodyIsRendered = (!question || fence) && !player && !isAnswerMessage(msg, answerMap);
         // A player's own audio files are its tracks, not separate chips.
         const attachmentsMsg = player
             ? { ...msg, attachments: (msg.attachments || []).filter(
@@ -3104,7 +3206,7 @@
         el.innerHTML = `
             <div class="sender-name">${getMemberName(msg.from_id)}</div>
             ${renderReplyQuote(msg, answerMap)}
-            <div class="message-body markdown-body">${bodyIsRendered ? renderMessageBody(msg.body, msg.content_type) : ''}</div>
+            <div class="message-body markdown-body">${bodyIsRendered ? renderMessageBody(fence ? fence.text : msg.body, msg.content_type) : ''}</div>
             ${renderAttachments(attachmentsMsg)}
             ${renderReactionBadges(msg.mid, reactionMap)}
             <div class="message-time" title="${isPending ? '' : formatAbsolute(msg.created_at)}">${isPending ? 'Sending...' : formatTime(msg.created_at)}</div>

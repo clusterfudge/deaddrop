@@ -1471,3 +1471,133 @@ class TestAnswerInPlace:
         page.set_viewport_size({"width": 844, "height": 390})
         page.wait_for_timeout(100)
         assert _tap_targets_under_44px(page, SEEDED_QUESTION_MID) == []
+
+
+# The twin-room message that prompted fence support: prose, then a
+# notes-style fence in deaddrop_ask's loose input shape.
+FENCE_PAYLOAD = {
+    "title": "Replicant restart",
+    "questions": [
+        {
+            "qid": "replicant-restart",
+            "question": "What should I do?",
+            "options": [
+                "Resume same game (recommended)",
+                "Fresh game: wipe account + new code",
+                "Leave it ended",
+            ],
+            "allow_free_text": True,
+        }
+    ],
+}
+FENCE_BODY = (
+    "The box is running but the game ended itself.\n\n"
+    f"```question\n{json.dumps(FENCE_PAYLOAD)}\n```"
+)
+
+
+class TestQuestionFence:
+    """A ```question fence in a markdown message is the same card
+    deaddrop_ask posts, keyed by the message's own mid."""
+
+    def test_parser_normalizes_the_loose_shape_and_strips_the_fence(self, page):
+        parsed = page.evaluate("(body) => parseQuestionFence(body)", FENCE_BODY)
+        assert parsed["text"] == "The box is running but the game ended itself."
+        # One question is a single card, as deaddrop_ask posts it.
+        assert parsed["payload"]["isForm"] is False
+        assert parsed["payload"]["title"] == "Replicant restart"
+        (q,) = parsed["payload"]["questions"]
+        assert q["qid"] == "replicant-restart"
+        assert q["prompt"] == "What should I do?"
+        assert q["allow_free_text"] is True
+        # Ids minted the way deaddrop_ask's _slug mints them.
+        assert [o["id"] for o in q["options"]] == [
+            "resume-same-game-recommended",
+            "fresh-game-wipe-account-new-code",
+            "leave-it-ended",
+        ]
+
+    def test_parser_mints_qids_and_keeps_a_form_a_form(self, page):
+        body = (
+            "```question\n"
+            + json.dumps(
+                {
+                    "questions": [
+                        {"question": "Ship it?", "options": ["Yes", "No"]},
+                        {"qid": "who", "prompt": "Who?", "options": [{"id": "me", "label": "Me"}]},
+                    ]
+                }
+            )
+            + "\n```"
+        )
+        payload = page.evaluate("(body) => parseQuestionFence(body).payload", body)
+        assert payload["isForm"] is True
+        assert [q["qid"] for q in payload["questions"]] == ["ship-it", "who"]
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "no fence here",
+            "```question\n{not json\n```",
+            '```question\n{"question": "No options", "options": []}\n```',
+            '```json\n{"question": "Q", "options": ["a", "b"]}\n```',
+        ],
+    )
+    def test_parser_rejects_what_is_not_a_card(self, page, body):
+        assert page.evaluate("(body) => parseQuestionFence(body)", body) is None
+
+    def test_fence_renders_as_text_plus_card(self, page):
+        _seed(page, [_plain_msg(SEEDED_QUESTION_MID, body=FENCE_BODY)])
+        bubble = _bubble(page, SEEDED_QUESTION_MID)
+        assert bubble.locator("pre").count() == 0
+        assert "The box is running" in bubble.locator(".message-body > p").inner_text()
+        card = _card(page, SEEDED_QUESTION_MID)
+        assert card.get_attribute("data-qid") == "replicant-restart"
+        assert card.locator(".question-option").count() == 3
+
+    def test_tap_answers_the_fence_message(self, page):
+        _seed(page, [_plain_msg(SEEDED_QUESTION_MID, body=FENCE_BODY)])
+        _card(page, SEEDED_QUESTION_MID).locator(
+            '.question-option[data-option-id="leave-it-ended"]'
+        ).click()
+        page.wait_for_function("window.__sent.length === 1", timeout=5000)
+        sent = page.evaluate("window.__sent[0]")
+        assert sent["reference_mid"] == SEEDED_QUESTION_MID
+        assert sent["body"] == "\u25b8 Leave it ended\nanswer:replicant-restart:leave-it-ended"
+
+        # The answer reads back on the card and has no bubble; the text stays.
+        page.wait_for_function(f"roomMessages.some(m => m.mid === '{ANSWER_MID}')", timeout=5000)
+        page.wait_for_timeout(200)
+        card = _card(page, SEEDED_QUESTION_MID)
+        assert "question-readback" in (card.get_attribute("class") or "")
+        assert card.locator(".question-qa-answer").inner_text() == "Leave it ended"
+        assert _bubble(page, ANSWER_MID).count() == 0
+        assert "The box is running" in _bubble(page, SEEDED_QUESTION_MID).inner_text()
+
+    def test_fence_beside_an_ask_card_yields_only_the_card(self, page):
+        ask = {
+            "qid": "replicant-restart-what-should-i-do",
+            "prompt": "Replicant restart: what should I do?",
+            "options": [{"id": "resume", "label": "Resume"}, {"id": "leave", "label": "Leave"}],
+            "title": "Replicant restart",
+        }
+        _seed(
+            page,
+            [
+                _plain_msg(SEEDED_QUESTION_MID, body=FENCE_BODY, at="10:00:00"),
+                _question_msg(SEEDED_OTHER_MID, ask, at="10:00:07"),
+            ],
+        )
+        fence_bubble = _bubble(page, SEEDED_QUESTION_MID)
+        assert fence_bubble.locator(".question-card").count() == 0
+        assert fence_bubble.locator("pre").count() == 0
+        assert "The box is running" in fence_bubble.inner_text()
+        assert page.locator("#room-message-list .question-card").count() == 1
+        assert _card(page, SEEDED_OTHER_MID).count() == 1
+
+    def test_another_senders_card_does_not_shadow_a_fence(self, page):
+        ask = {"qid": "q", "prompt": "Unrelated?", "options": [{"id": "y", "label": "Y"}]}
+        other = _question_msg(SEEDED_OTHER_MID, ask, at="10:00:07")
+        other["from_id"] = "alice-id"
+        _seed(page, [_plain_msg(SEEDED_QUESTION_MID, body=FENCE_BODY), other])
+        assert _card(page, SEEDED_QUESTION_MID).count() == 1
