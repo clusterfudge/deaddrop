@@ -147,12 +147,12 @@ def test_rekey_namespace_ambiguous_or_unknown_lists_candidates(server, capsys):
 def _failing_store(monkeypatch, *, raise_error):
     import httpx
 
-    def patch(url, *, json=None, timeout=None):
+    def get(url, *, timeout=None):
         if raise_error:
             raise httpx.ConnectError("refused")
         return httpx.Response(503)
 
-    monkeypatch.setattr(cli.httpx, "patch", patch)
+    monkeypatch.setattr(cli.httpx, "get", get)
 
 
 def _map(tmp_path, ids):
@@ -204,3 +204,35 @@ def test_rekey_all_stops_at_the_first_store_failure(server, capsys, monkeypatch,
     assert [_versions(server, cfg)[i] for i in order] == [2, 1, 1]
     for secret in [*before.values(), *_local_secrets(cfg).values()]:
         assert secret not in out + err
+
+
+def test_push_credential_replaces_the_entry_and_keeps_its_other_fields(
+    monkeypatch, tmp_path, capfd
+):
+    monkeypatch.setattr(
+        cli.httpx,
+        "get",
+        lambda url, *, timeout=None: cli.httpx.Response(
+            200, json={"ok": True, "data": {"secret": "fake-old", "room_id": "r1"}}
+        ),
+    )
+    out = tmp_path / "put.json"
+    fake = tmp_path / "credstore"
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "fd = int(sys.argv[sys.argv.index('--fields-fd') + 1])\n"
+        f"json.dump([sys.argv[1:4], json.load(os.fdopen(fd))], open({str(out)!r}, 'w'))\n"
+    )
+    fake.chmod(0o755)
+    monkeypatch.setattr(cli, "CREDSTORE_BIN", str(fake))
+    assert cli._push_credential("cred-a", "secret", "fake-new") is True
+    assert json.loads(out.read_text()) == [
+        ["put", "cred-a", "--replace"],
+        {"secret": "fake-new", "room_id": "r1"},
+    ]
+    fake.write_text("#!/bin/sh\nexit 1\n")
+    assert cli._push_credential("cred-a", "secret", "fake-new") is False
+    captured = capfd.readouterr()
+    assert "credstore put cred-a: exit 1" in captured.err
+    assert "fake-new" not in captured.out + captured.err

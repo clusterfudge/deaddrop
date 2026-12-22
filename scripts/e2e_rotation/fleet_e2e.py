@@ -92,7 +92,13 @@ class Run:
         p = subprocess.run(
             ["nice", "-n", "19", str(VBIN / "deadrop"), *args],
             cwd=BASE,
-            env=child_env(XDG_CONFIG_HOME=XDG, HOME=HOME, DDFLEET_DELIVERED=DELIVERED),
+            env=child_env(
+                XDG_CONFIG_HOME=XDG,
+                HOME=HOME,
+                DDFLEET_DELIVERED=DELIVERED,
+                HEARE_CREDENTIAL_STORE_URL=self.store.url,
+                HEARE_CREDSTORE_BIN=HERE / "clients" / "credstore_put.py",
+            ),
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -356,8 +362,6 @@ class Run:
         return [
             "--credential-map",
             str(self.cmap),
-            "--credential-store",
-            self.store.url,
             "--invite-dir",
             str(INVITES),
             "--deliver-cmd",
@@ -410,7 +414,7 @@ class Run:
         )
         self.refresh_versions(2)
         self.check(
-            "rotation: store PATCHed for both store-driven identities",
+            "rotation: store updated for both store-driven identities",
             self.store.get(fc.PYCLIENT_CRED)["secret"] == self.sec["pyclient"][2]
             and self.store.get(fc.H1_CRED)["secret"] == self.sec["h1"][2],
         )

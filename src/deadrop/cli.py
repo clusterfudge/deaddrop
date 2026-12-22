@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1903,7 +1904,8 @@ def room_messages(
 rekey_app = cyclopts.App(name="rekey", help="Secret rotation, burns and recovery invites")
 app.command(rekey_app)
 
-DEFAULT_CREDENTIAL_STORE = "http://localhost:9876"
+CREDENTIAL_STORE_URL = os.environ.get("HEARE_CREDENTIAL_STORE_URL", "http://127.0.0.1:9877")
+CREDSTORE_BIN = os.environ.get("HEARE_CREDSTORE_BIN", "/opt/agentbox/bin/credstore")
 
 
 def _ttl_seconds(value: str) -> int:
@@ -2013,19 +2015,39 @@ def _load_credential_map(path: str | None) -> dict[str, dict]:
     return data
 
 
-def _push_credential(store: str, credential: str, field: str, secret: str) -> bool:
-    """Merge the new secret into one field of a credential-store entry (PATCH)."""
+def _push_credential(credential: str, field: str, secret: str) -> bool:
+    """Replace a credential-store entry with the same fields and the new secret in one.
+
+    The store's HTTP side is read-only; ``credstore put`` writes whole entries.
+    The fields travel on a pipe, never argv or the environment.
+    """
     try:
-        resp = httpx.patch(
-            f"{store}/api/credentials/{credential}",
-            json={"fields": {field: secret}},
-            timeout=10.0,
-        )
+        resp = httpx.get(f"{CREDENTIAL_STORE_URL}/api/credentials/{credential}", timeout=10.0)
     except httpx.HTTPError as e:
         print(f"  credential store unreachable ({type(e).__name__})", file=sys.stderr)
         return False
     if resp.status_code >= 400:
         print(f"  credential store returned {resp.status_code} for {credential}", file=sys.stderr)
+        return False
+    fields = {**resp.json()["data"], field: secret}
+    r, w = os.pipe()
+    try:
+        os.write(w, json.dumps(fields).encode())
+        os.close(w)
+        proc = subprocess.run(
+            [CREDSTORE_BIN, "put", credential, "--replace", "--fields-fd", str(r)],
+            pass_fds=(r,),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"  credstore put {credential}: {type(e).__name__}", file=sys.stderr)
+        return False
+    finally:
+        os.close(r)
+    if proc.returncode:
+        print(f"  credstore put {credential}: exit {proc.returncode}", file=sys.stderr)
         return False
     return True
 
@@ -2107,7 +2129,6 @@ def _rekey_one(
     invite_dir: Path,
     deliver_cmd: str | None,
     credential_map: dict[str, dict],
-    credential_store: str,
     pin: str | None = None,
     rotated: list[str] | None = None,
     credential_map_path: str | None = None,
@@ -2147,7 +2168,7 @@ def _rekey_one(
     print(f"{identity_id}  v{data['version']} minted  burned={burned}")
     entry = credential_map.get(identity_id)
     if entry:
-        ok = _push_credential(credential_store, entry["credential"], entry["field"], secret)
+        ok = _push_credential(entry["credential"], entry["field"], secret)
         print(
             f"  credential {entry['credential']}.{entry['field']}: {'updated' if ok else 'FAILED'}"
         )
@@ -2156,7 +2177,7 @@ def _rekey_one(
                 f"Error: {identity_id} is rotated (new secret in {ns_cfg.get_path()}) but"
                 f" credential {entry['credential']} still holds the old one. Fix the store, then"
                 f" run: deadrop rekey identity {ns_cfg.ns} {identity_id}"
-                f" --credential-map {credential_map_path} --credential-store {credential_store}"
+                f" --credential-map {credential_map_path}"
                 f"  (or with a PIN on file: deadrop rekey invite {ns_cfg.ns} {identity_id})",
                 file=sys.stderr,
             )
@@ -2189,7 +2210,6 @@ def rekey_identity_cmd(
     invite_dir: str | None = None,
     deliver_cmd: str | None = None,
     credential_map: str | None = None,
-    credential_store: str = DEFAULT_CREDENTIAL_STORE,
 ):
     """Mint a new secret version for one identity (same id, same rooms).
 
@@ -2197,7 +2217,7 @@ def rekey_identity_cmd(
     seconds); --revoke-now burns them immediately. --set-pin prompts for a
     new recovery PIN.
 
-    Fix-forward: identities in --credential-map get the new secret PATCHed
+    Fix-forward: identities in --credential-map get the new secret written
     into the credential store; the rest get a single-use recovery invite
     written to a 0600 file (and piped to --deliver-cmd's stdin, if given).
     A failed credential-store update exits 1 with the recovery command.
@@ -2214,7 +2234,6 @@ def rekey_identity_cmd(
         invite_dir=Path(invite_dir) if invite_dir else _default_invite_dir(),
         deliver_cmd=deliver_cmd,
         credential_map=_load_credential_map(credential_map),
-        credential_store=credential_store,
         pin=_prompt_pin() if set_pin and not dry_run else None,
         credential_map_path=credential_map,
     )
@@ -2233,7 +2252,6 @@ def rekey_all_cmd(
     invite_dir: str | None = None,
     deliver_cmd: str | None = None,
     credential_map: str | None = None,
-    credential_store: str = DEFAULT_CREDENTIAL_STORE,
 ):
     """Emergency runbook: mint a new secret version for every identity.
 
@@ -2285,7 +2303,6 @@ def rekey_all_cmd(
                 invite_dir=Path(invite_dir) if invite_dir else _default_invite_dir(),
                 deliver_cmd=deliver_cmd,
                 credential_map=cmap,
-                credential_store=credential_store,
                 rotated=rotated,
                 credential_map_path=credential_map,
             )
