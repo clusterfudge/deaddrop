@@ -81,8 +81,8 @@ def test_rekey_all_runs_when_every_pinless_identity_is_mapped_or_excluded(
 ):
     cfg, ids = _namespace(server, "Twin", ["alice", "bob", "carol"], pins={"alice"})
     cmap = tmp_path / "map.json"
-    cmap.write_text(f'{{"{ids["carol"]}": {{"credential": "c", "field": "secret"}}}}')
-    monkeypatch.setattr(cli, "_push_credential", lambda *a: True)
+    cmap.write_text(f'{{"{ids["carol"]}": {{"credential": "cred-carol", "field": "secret"}}}}')
+    _store(monkeypatch, tmp_path)
     cli.rekey_all_cmd(
         cfg.ns,
         exclude=[ids["bob"]],
@@ -144,15 +144,29 @@ def test_rekey_namespace_ambiguous_or_unknown_lists_candidates(server, capsys):
     assert "no local namespace matches 'nope'" in err and a.ns in err and b.ns in err
 
 
-def _failing_store(monkeypatch, *, raise_error):
-    import httpx
+def _store(monkeypatch, tmp_path, *, bad=None, answer=None, put_exit=0):
+    """A stand-in store. ``answer`` (a response or an exception) replaces the entry ``bad``."""
 
-    def patch(url, *, json=None, timeout=None):
-        if raise_error:
-            raise httpx.ConnectError("refused")
-        return httpx.Response(503)
+    def get(url, *, timeout=None):
+        if answer is not None and url.endswith(f"/{bad}"):
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        return cli.httpx.Response(
+            200, json={"ok": True, "data": {"secret": "old", "room_id": "r1"}}
+        )
 
-    monkeypatch.setattr(cli.httpx, "patch", patch)
+    fake = tmp_path / "credstore"
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "fields = json.load(os.fdopen(int(sys.argv[sys.argv.index('--fields-fd') + 1])))\n"
+        f"if {put_exit}: sys.exit('credstored is sealed')\n"
+        f"json.dump([sys.argv[1:4], fields], open({str(tmp_path / 'put.json')!r}, 'w'))\n"
+    )
+    fake.chmod(0o755)
+    monkeypatch.setattr(cli.httpx, "get", get)
+    monkeypatch.setattr(cli, "CREDSTORE_BIN", str(fake))
 
 
 def _map(tmp_path, ids):
@@ -168,7 +182,7 @@ def test_rekey_identity_exits_nonzero_when_the_store_update_fails(
 ):
     cfg, ids = _namespace(server, "Twin", ["alice"])
     old = _local_secrets(cfg)[ids["alice"]]
-    _failing_store(monkeypatch, raise_error=False)
+    _store(monkeypatch, tmp_path, put_exit=1)
     cmap = _map(tmp_path, ids)
     with pytest.raises(SystemExit) as e:
         cli.rekey_identity_cmd("twin", ids["alice"], credential_map=cmap)
@@ -177,7 +191,7 @@ def test_rekey_identity_exits_nonzero_when_the_store_update_fails(
     new = _local_secrets(cfg)[ids["alice"]]
     assert new != old and _versions(server, cfg)[ids["alice"]] == 2
     assert "credential cred-alice.secret: FAILED" in out
-    assert "returned 503 for cred-alice" in err
+    assert "credstore put cred-alice: exit 1: credstored is sealed" in err
     assert f"deadrop rekey identity {cfg.ns} {ids['alice']} --credential-map {cmap}" in err
     assert f"deadrop rekey invite {cfg.ns} {ids['alice']}" in err
     assert new not in out + err and old not in out + err
@@ -192,15 +206,76 @@ def test_rekey_all_stops_at_the_first_store_failure(server, capsys, monkeypatch,
             f"/{cfg.ns}/identities", headers={"X-Namespace-Secret": cfg.secret}
         ).json()
     ]
-    _failing_store(monkeypatch, raise_error=True)
+    _store(monkeypatch, tmp_path, put_exit=1)
     with pytest.raises(SystemExit) as e:
         cli.rekey_all_cmd(cfg.ns, credential_map=_map(tmp_path, ids))
     assert e.value.code == 1
     out, err = capsys.readouterr()
-    assert "credential store unreachable (ConnectError)" in err
+    assert ": exit 1: credstored is sealed" in err
     assert f"ABORTED at {order[0]}: 1/3 rotated" in err
     assert f"rotated      {order[0]}" in err and "(fix-forward did not finish)" in err
     assert f"NOT rotated  {order[1]}" in err and f"NOT rotated  {order[2]}" in err
     assert [_versions(server, cfg)[i] for i in order] == [2, 1, 1]
     for secret in [*before.values(), *_local_secrets(cfg).values()]:
         assert secret not in out + err
+
+
+def _entry(**fields):
+    return cli.httpx.Response(200, json={"ok": True, "data": fields})
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize(
+    "answer, message",
+    [
+        (cli.httpx.ConnectError("refused"), "unreachable (ConnectError)"),
+        (cli.httpx.Response(423), "returned 423 for cred-bob"),
+        (cli.httpx.Response(404), "returned 404 for cred-bob"),
+        (cli.httpx.Response(200, json={"ok": False}), "without data for cred-bob"),
+        (cli.httpx.Response(200, text="not json"), "without data for cred-bob"),
+        (_entry(other="fake-value"), "cred-bob has no field secret"),
+        (_entry(secret="fake-value", big="x" * 3000), "cred-bob is too long"),
+        (_entry(secret="fake-value", big="x" * 70000), "cred-bob is too long"),
+    ],
+)
+def test_rekey_rotates_nothing_when_a_mapped_entry_cannot_be_updated(
+    server, capsys, monkeypatch, tmp_path, answer, message, dry_run
+):
+    cfg, ids = _namespace(server, "Twin", ["alice", "bob"])
+    before = _local_secrets(cfg)
+    _store(monkeypatch, tmp_path, bad="cred-bob", answer=answer)
+    cmap = _map(tmp_path, ids)
+    for call in (
+        lambda: cli.rekey_all_cmd(cfg.ns, credential_map=cmap, dry_run=dry_run),
+        lambda: cli.rekey_identity_cmd(cfg.ns, ids["bob"], credential_map=cmap, dry_run=dry_run),
+    ):
+        with pytest.raises(SystemExit) as e:
+            call()
+        assert e.value.code == 1
+        out, err = capsys.readouterr()
+        assert "nothing was rotated" in err and message in err
+        assert "fake-value" not in out + err
+    assert _local_secrets(cfg) == before
+    assert _versions(server, cfg) == {ids["alice"]: 1, ids["bob"]: 1}
+
+
+def test_rekey_rotates_nothing_without_the_credstore_binary(server, capsys, monkeypatch, tmp_path):
+    cfg, ids = _namespace(server, "Twin", ["alice"])
+    _store(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli, "CREDSTORE_BIN", str(tmp_path / "absent"))
+    with pytest.raises(SystemExit):
+        cli.rekey_identity_cmd(cfg.ns, ids["alice"], credential_map=_map(tmp_path, ids))
+    assert "run this on the credential store's host" in capsys.readouterr().err
+    assert _versions(server, cfg) == {ids["alice"]: 1}
+
+
+def test_rekey_replaces_the_entry_and_keeps_its_other_fields(server, capsys, monkeypatch, tmp_path):
+    cfg, ids = _namespace(server, "Twin", ["alice"])
+    _store(monkeypatch, tmp_path)
+    cli.rekey_identity_cmd(cfg.ns, ids["alice"], credential_map=_map(tmp_path, ids))
+    new = _local_secrets(cfg)[ids["alice"]]
+    argv, fields = json.loads((tmp_path / "put.json").read_text())
+    assert argv == ["put", "cred-alice", "--replace"]
+    assert fields == {"secret": new, "room_id": "r1"}
+    out, err = capsys.readouterr()
+    assert "cred-alice.secret: updated" in out and new not in out + err

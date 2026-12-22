@@ -129,7 +129,7 @@ def thermal_wait(limit: float = float(os.environ.get("DDFLEET_MAX_TEMP", "85")))
 
 # ── throwaway credential store ─────────────────────────────────────────────
 # Implements the two calls the clients make: GET /api/credentials/<name>
-# -> {"ok": true, "data": {field: value}} and PATCH {"fields": {...}} (cli._push_credential).
+# -> {"ok": true, "data": {field: value}} and, for clients/credstore_put.py, PUT {"fields": {...}}.
 
 
 class CredStore:
@@ -170,7 +170,7 @@ class CredStore:
                     else {"ok": False, "error": "not found"},
                 )
 
-            def do_PATCH(self):
+            def do_PUT(self):
                 name = self._name()
                 body = json.loads(
                     self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}"
@@ -180,10 +180,10 @@ class CredStore:
                     if not name or name not in store.data or not isinstance(fields, dict):
                         code = 404 if name not in store.data else 400
                     else:
-                        store.data[name].update({k: str(v) for k, v in fields.items()})
+                        store.data[name] = {k: str(v) for k, v in fields.items()}
                         store._persist()
                         code = 200
-                store.requests.append(("PATCH", str(name), code))
+                store.requests.append(("PUT", str(name), code))
                 self._reply(code, {"ok": code == 200})
 
         self.server = ThreadingHTTPServer(("127.0.0.1", free_port()), H)

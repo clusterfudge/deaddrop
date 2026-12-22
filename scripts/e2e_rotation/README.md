@@ -23,7 +23,7 @@ headless Chromium, a harness1 tools checkout and a few minutes of wall time; run
 
 | client | real code | how it recovers | proves |
 |---|---|---|---|
-| `pyclient` | `deadrop.client.Deaddrop`, bundle re-read from the credential store on each start | `rekey` PATCHes the store; next start just works | the `--credential-store` fix-forward route |
+| `pyclient` | `deadrop.client.Deaddrop`, bundle re-read from the credential store on each start | `rekey` replaces the store entry; next start just works | the `--credential-map` fix-forward route |
 | `h1-tools` | harness1 `comms/deaddrop_send_room.py` + `deaddrop_read_room.py`, unmodified | every call re-reads the store | the same route through the scripts the twin actually runs |
 | `h1-watcher` | harness1 `feeds/deaddrop_watcher.py` main loop, unmodified | logs a 403 after the burn, then re-reads the store and keeps delivering (tools #120); older tools go dark until restarted, which also passes and is reported as `dark until restart` | that a long-lived reader never keeps reading on a burned secret, which recovery route it took, and that a restart also recovers |
 | `mcp` | `mcp` streamable-HTTP client + `ClientSession` against `/mcp/{ns}/{secret}` | recovery invite claimed with the PIN; new URL | the invite route for a client with the secret in its URL; the old URL gets an opaque 401 |
@@ -42,7 +42,7 @@ real store is never contacted.
 | setup | 1 | push subscription registered for the browser identity |
 | healthy | 6 | watcher up; every client posts + reads; the watcher sees another client's message |
 | dry-run | 3 | `rekey all --dry-run` plans 4, routes 2 to the store and 2 to invites, changes nothing |
-| rotation | 3 | both rekeys succeed; store PATCHed for both store-driven identities; invites delivered 0600 via `--deliver-cmd` |
+| rotation | 3 | both rekeys succeed; store updated for both store-driven identities; invites delivered 0600 via `--deliver-cmd` |
 | overlap | 5 | every v1 still accepted before its successor is used; the watcher still receiving |
 | grace | 15 | each client recovers by its route; each burned v1 gets 403 `credential_retired`; watcher 403 then store re-read (or dark), and back after restart; stale tab alert + fresh invite; `deadrop claim` refuses a recovery invite (no PIN input: a finding); MCP v2 == claimed secret, old URL 401 |
 | grace final | 6 | all five clients post + read; history intact |
