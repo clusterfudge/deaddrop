@@ -24,7 +24,7 @@ migrated state. The release task is read from the Procfile, so this is the
 command dokku runs before a deploy.
 
 Credentials: the Turso platform token is read from the credential store
-entry ``turso`` inside this process (bridge :9877, else :9876) and never
+entry ``turso`` inside this process (credstored bridge, :9877) and never
 printed. The clone's database token is minted for the clone only, lives in
 memory/env of child processes, and expires in a day.
 
@@ -65,20 +65,15 @@ def _guard(name: str) -> None:
 
 
 def _platform_token() -> str:
-    last: Exception | None = None
-    for base in ("http://127.0.0.1:9877", "http://127.0.0.1:9876"):
-        try:
-            with urllib.request.urlopen(f"{base}/api/credentials/turso", timeout=10) as r:
-                d = json.load(r)
-            d = d.get("data", d)
-            tok = d.get("api_token") or d.get("token") or d.get("api_key") or d.get("secret")
-            if tok:
-                return tok
-        except Exception as e:  # noqa: BLE001 - try the next source
-            last = e
-    sys.exit(
-        f"credential 'turso' unavailable ({type(last).__name__ if last else 'no token field'})"
-    )
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:9877/api/credentials/turso", timeout=10) as r:
+            d = json.load(r)["data"]
+    except Exception as e:  # noqa: BLE001 - no body: it could hold the credential
+        sys.exit(f"credential 'turso' unavailable ({type(e).__name__})")
+    tok = d.get("api_token") or d.get("token") or d.get("api_key") or d.get("secret")
+    if not tok:
+        sys.exit("credential 'turso' unavailable (no token field)")
+    return tok
 
 
 def _api(method: str, path: str, body: dict | None = None) -> dict:
