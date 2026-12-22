@@ -62,7 +62,10 @@ nor block it.
 `agents.json` maps identity ids to credential-store entries:
 `{"<id>": {"credential": "deaddrop.fritz", "field": "secret"}}`; those get
 the new secret written into the store with `credstore put --replace`, so run
-`rekey` on the store's host. Everyone else gets a **recovery
+`rekey` on the store's host. Every mapped entry is checked before the first
+rotation. The write replaces the whole entry without a version check, so a
+change someone else makes to another of its fields at the same moment is lost;
+`credstore rollback` has the last 10 versions. Everyone else gets a **recovery
 invite**: single use, at most 15 minutes, needs the identity's PIN, and
 minting one revokes the identity's earlier unclaimed ones. The URL is written
 to `~/.config/deadrop/recovery/<id>-<invite>.url` (0600) and, with

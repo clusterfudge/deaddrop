@@ -14,8 +14,10 @@ Mailbox owners receive their credentials from the admin and use the API directly
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -1906,6 +1908,7 @@ app.command(rekey_app)
 
 CREDENTIAL_STORE_URL = os.environ.get("HEARE_CREDENTIAL_STORE_URL", "http://127.0.0.1:9877")
 CREDSTORE_BIN = os.environ.get("HEARE_CREDSTORE_BIN", "/opt/agentbox/bin/credstore")
+CREDSTORE_MAX = 4096  # credstored's admin request limit
 
 
 def _ttl_seconds(value: str) -> int:
@@ -2015,6 +2018,44 @@ def _load_credential_map(path: str | None) -> dict[str, dict]:
     return data
 
 
+def _read_entry(credential: str, field: str) -> dict:
+    """The entry's fields. ValueError, naming no value, unless ``field`` in it can be replaced here."""
+    try:
+        resp = httpx.get(f"{CREDENTIAL_STORE_URL}/api/credentials/{credential}", timeout=10.0)
+    except httpx.HTTPError as e:
+        raise ValueError(f"credential store unreachable ({type(e).__name__})") from None
+    if resp.status_code != 200:
+        raise ValueError(f"credential store returned {resp.status_code} for {credential}")
+    try:
+        fields = dict(resp.json()["data"])
+    except (KeyError, TypeError, ValueError):
+        raise ValueError(f"credential store answered without data for {credential}") from None
+    if field not in fields:
+        raise ValueError(f"{credential} has no field {field}")
+    if shutil.which(CREDSTORE_BIN) is None:
+        raise ValueError(f"no {CREDSTORE_BIN} here; run this on the credential store's host")
+    # `credstore put` sends one admin request: "put <id> replace <base64 of the JSON>".
+    body = json.dumps({**fields, field: "0" * 64}, ensure_ascii=False, separators=(",", ":"))
+    if len(f"put {credential} replace ") + len(base64.b64encode(body.encode())) >= CREDSTORE_MAX:
+        raise ValueError(f"{credential} is too long for one credstore put")
+    return fields
+
+
+def _check_mapped(targets: list[str], credential_map: dict[str, dict]) -> None:
+    """Before anything rotates: every mapped entry must be readable and writable."""
+    errors = []
+    for entry in (credential_map[t] for t in targets if t in credential_map):
+        try:
+            _read_entry(entry["credential"], entry["field"])
+        except ValueError as e:
+            errors.append(str(e))
+    if errors:
+        print("Error: the credential store is not ready; nothing was rotated:", file=sys.stderr)
+        for e in dict.fromkeys(errors):
+            print(f"  {e}", file=sys.stderr)
+        sys.exit(1)
+
+
 def _push_credential(credential: str, field: str, secret: str) -> bool:
     """Replace a credential-store entry with the same fields and the new secret in one.
 
@@ -2022,14 +2063,10 @@ def _push_credential(credential: str, field: str, secret: str) -> bool:
     The fields travel on a pipe, never argv or the environment.
     """
     try:
-        resp = httpx.get(f"{CREDENTIAL_STORE_URL}/api/credentials/{credential}", timeout=10.0)
-    except httpx.HTTPError as e:
-        print(f"  credential store unreachable ({type(e).__name__})", file=sys.stderr)
+        fields = {**_read_entry(credential, field), field: secret}
+    except ValueError as e:
+        print(f"  {e}", file=sys.stderr)
         return False
-    if resp.status_code >= 400:
-        print(f"  credential store returned {resp.status_code} for {credential}", file=sys.stderr)
-        return False
-    fields = {**resp.json()["data"], field: secret}
     r, w = os.pipe()
     try:
         os.write(w, json.dumps(fields).encode())
@@ -2047,7 +2084,8 @@ def _push_credential(credential: str, field: str, secret: str) -> bool:
     finally:
         os.close(r)
     if proc.returncode:
-        print(f"  credstore put {credential}: exit {proc.returncode}", file=sys.stderr)
+        why = proc.stderr.strip()[-300:]
+        print(f"  credstore put {credential}: exit {proc.returncode}: {why}", file=sys.stderr)
         return False
     return True
 
@@ -2175,7 +2213,7 @@ def _rekey_one(
         if not ok:
             print(
                 f"Error: {identity_id} is rotated (new secret in {ns_cfg.get_path()}) but"
-                f" credential {entry['credential']} still holds the old one. Fix the store, then"
+                f" credential {entry['credential']} may still hold the old one. Fix the store, then"
                 f" run: deadrop rekey identity {ns_cfg.ns} {identity_id}"
                 f" --credential-map {credential_map_path}"
                 f"  (or with a PIN on file: deadrop rekey invite {ns_cfg.ns} {identity_id})",
@@ -2220,9 +2258,12 @@ def rekey_identity_cmd(
     Fix-forward: identities in --credential-map get the new secret written
     into the credential store; the rest get a single-use recovery invite
     written to a 0600 file (and piped to --deliver-cmd's stdin, if given).
+    Mapped entries are checked first; if one cannot be updated, nothing is rotated.
     A failed credential-store update exits 1 with the recovery command.
     """
     ns_cfg = _rekey_ns_config(ns)
+    cmap = _load_credential_map(credential_map)
+    _check_mapped([identity_id], cmap)
     _rekey_one(
         ns_cfg,
         identity_id,
@@ -2233,7 +2274,7 @@ def rekey_identity_cmd(
         invite_ttl=invite_ttl,
         invite_dir=Path(invite_dir) if invite_dir else _default_invite_dir(),
         deliver_cmd=deliver_cmd,
-        credential_map=_load_credential_map(credential_map),
+        credential_map=cmap,
         pin=_prompt_pin() if set_pin and not dry_run else None,
         credential_map_path=credential_map,
     )
@@ -2259,7 +2300,8 @@ def rekey_all_cmd(
     route) and changes nothing.
 
     Unless --no-invite, every target outside --credential-map needs a recovery
-    PIN; if any lacks one, nothing is rotated (dry run included). A failure
+    PIN, and every mapped entry must be readable and writable in the credential
+    store; if not, nothing is rotated (dry run included). A failure
     mid-run, including a failed credential-store update, stops the run and
     lists which identities were rotated and which were not.
     """
@@ -2270,6 +2312,7 @@ def rekey_all_cmd(
     cmap = _load_credential_map(credential_map)
     mode = "DRY RUN" if dry_run else ("REVOKE NOW" if revoke_now else f"grace={grace}s")
     print(f"namespace {ns_cfg.ns}: {len(targets)} identities ({len(skip)} excluded)  [{mode}]")
+    _check_mapped(targets, cmap)
     if invite and any(t not in cmap for t in targets):
         rows = _rekey_http("GET", f"/{ns_cfg.ns}/rekeys", ns_cfg).json()
         pin_set = {r["identity_id"]: r["pin_set"] for r in rows}
