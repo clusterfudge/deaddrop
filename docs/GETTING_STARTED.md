@@ -137,7 +137,11 @@ export HEARE_AUTH_URL=https://your-heare-auth-instance.com
 uv run deadrop serve
 ```
 
-Admin requests require a bearer token:
+Admin requests require a bearer token whose key is marked as a deaddrop admin. Any
+other valid key gets a 403:
+```bash
+heare-auth create --name "deaddrop admin" --metadata '{"deaddrop_admin": true}'
+```
 ```bash
 curl -X POST http://localhost:8000/admin/namespaces \
   -H "Authorization: Bearer your-heare-auth-token" \

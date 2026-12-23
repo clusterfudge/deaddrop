@@ -271,6 +271,7 @@ export DEADROP_AUTH_MODULE=myapp.auth
 deadrop serve
 
 # Option 2: heare-auth service
+# Admin keys need the mark: heare-auth create --name ... --metadata '{"deaddrop_admin": true}'
 export HEARE_AUTH_URL=https://your-auth-service.com
 deadrop serve
 
@@ -296,7 +297,8 @@ def verify_bearer_token(token: str) -> AuthResult:
     """Verify a bearer token and return auth result."""
     # Your verification logic here
     if valid:
-        return AuthResult(valid=True, key_id="...", name="...", metadata={})
+        # Admin routes also require metadata["deaddrop_admin"] is True
+        return AuthResult(valid=True, key_id="...", name="...", metadata={"deaddrop_admin": True})
     return AuthResult(valid=False, error="Invalid token")
 
 def extract_bearer_token(authorization: str | None) -> str | None:

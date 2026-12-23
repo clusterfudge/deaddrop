@@ -607,7 +607,9 @@ def require_admin(authorization: str | None, x_admin_token: str | None) -> dict:
 
     Supports multiple modes:
     1. No-auth: DEADROP_NO_AUTH=1 (for development, no auth required)
-    2. Pluggable auth: DEADROP_AUTH_MODULE or HEARE_AUTH_URL (Bearer token)
+    2. Pluggable auth: DEADROP_AUTH_MODULE or HEARE_AUTH_URL (Bearer token).
+       The token's metadata must also carry {"deaddrop_admin": true}: a valid
+       token only says who the caller is.
     3. Legacy: X-Admin-Token header (fallback)
 
     Returns:
@@ -626,6 +628,8 @@ def require_admin(authorization: str | None, x_admin_token: str | None) -> dict:
         result = verify_bearer_token(token)
         if not result.valid:
             raise HTTPException(403, result.error or "Invalid token")
+        if (result.metadata or {}).get("deaddrop_admin") is not True:
+            raise HTTPException(403, "Token is not marked as a deaddrop admin")
 
         return {
             "method": get_auth_method_name(),
